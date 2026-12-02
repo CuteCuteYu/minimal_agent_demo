@@ -1,14 +1,15 @@
-"""离线测试：不调用任何模型，只验证 CreateProcess、日志、判定、排队与提示词。
+"""离线测试：不调用任何模型，只验证跨平台启动、日志、判定、排队与提示词。
 
 覆盖的边界（也是这个 demo 最容易写错的地方）：
 
-* ``CreateProcessW`` 真的能起进程、stdout/stderr 真的落到日志、退出码读得对；
+* ``process_launcher`` 真的能起进程、stdout/stderr 真的落到日志、退出码读得对；
 * 日志增量读取不会把 UTF-8 多字节字符切一半，也不会漏掉最后没有换行的半行；
-* 监控 agent 的输出解析失败时，退出码仍然拥有“最终否决权”；
+* 后台任务agent 的输出解析失败时，退出码仍然拥有“最终否决权”；
 * 主循环忙时结果必须排队、主循环一结束必须立刻投递；空闲时直接唤醒；
-* 后台完成通知必须带着任务 ID、摘要、日志/报告路径，且明确“不是用户的新消息”。
+* 后台完成通知必须带着任务 ID、摘要、日志/报告路径，且明确“不是用户的新消息”；
+* 启动握手失败（agent 没调用 start_process）时，任务会被清理，不会卡住主循环。
 
-运行：uv run python test_units.py（Windows；约 3~5 秒）
+运行：uv run python test_units.py（Windows / Linux / macOS；约 3~5 秒）
 """
 
 from __future__ import annotations
@@ -16,7 +17,8 @@ from __future__ import annotations
 import asyncio  # 编排测试
 import json  # 元数据
 import os  # 当前 PID
-import subprocess  # 只做命令行转义
+import shlex  # POSIX 命令行转义
+import subprocess  # Windows 命令行转义
 import sys  # 当前解释器
 import tempfile  # 临时目录/日志
 import time  # 等进程
@@ -26,7 +28,7 @@ from typing import Any  # 假任务/假 agent
 
 import background as bg  # 被测模块
 import main as demo  # 被测模块
-import win_process as win  # CreateProcess 封装
+import process_launcher as launcher  # 跨平台启动器
 
 # ============================================================
 # 小工具
@@ -34,25 +36,25 @@ import win_process as win  # CreateProcess 封装
 
 
 def _python_command(code: str) -> str:
-    """把一段 Python 代码变成 CreateProcessW 能用的命令行。"""
-    return subprocess.list2cmdline([sys.executable, "-c", code])
+    """把一段 Python 代码变成跨平台启动器能用的命令行。"""
+    if os.name == "nt":
+        return subprocess.list2cmdline([sys.executable, "-c", code])
+    return shlex.join([sys.executable, "-c", code])
 
 
-def _spawn(tmp: Path, code: str, name: str = "test.log") -> win.StartedProcess:
-    return win.create_process(
+def _spawn(tmp: Path, code: str, name: str = "test.log") -> launcher.LaunchedProcess:
+    return launcher.launch_process(
         _python_command(code),
         cwd=tmp,
         log_path=tmp / name,
     )
 
 
-def _wait(proc: win.StartedProcess, timeout: float = 10.0) -> win.ProcessStatus:
-    status = win.wait_for_exit(proc, timeout)
+def _wait(proc: launcher.LaunchedProcess, timeout: float = 10.0) -> launcher.ProcessStatus:
+    status = proc.wait(timeout)
     if status.alive:  # 测试失败时也别留下进程
-        win.terminate_process(proc)
-        proc.close()
+        proc.terminate()
         raise AssertionError(f"子进程 {proc.pid} 在 {timeout}s 内没有退出")
-    proc.close()
     return status
 
 
@@ -73,7 +75,7 @@ def _result(task_id: str = "bg-01", status: str = "success") -> bg.BackgroundRes
         output_tail="[TASK_DONE] ok",
         log_path=Path("workspace/background/bg-01.log"),
         report_path=Path("workspace/background/bg-01-report.md"),
-        source="monitor_agent",
+        source="background_agent",
     )
 
 
@@ -185,6 +187,15 @@ def test_parse_verdict() -> None:
     timeout = bg.parse_verdict('{"status":"timeout","summary":"还在跑"}', exit_code=None)
     assert timeout.status == "timeout"
 
+    # 任务自己打印了 [TASK_FAILED]，模型说成功、退出码是 0，也要判失败
+    marked = bg.parse_verdict(
+        '{"status":"success","summary":"模型说成功"}',
+        exit_code=0,
+        done_marker="TASK_FAILED",
+    )
+    assert marked.status == "failed"
+    assert any("TASK_FAILED" in item for item in marked.errors)
+
 
 def test_fallback_verdict_and_result() -> None:
     """监控失败时的确定性报告：成功/失败/超时三种状态都要合理。"""
@@ -194,19 +205,44 @@ def test_fallback_verdict_and_result() -> None:
 
     failed = StubTask()
     failed.exit_code = 3
-    verdict = bg.fallback_verdict(failed, "监控 agent 异常")
+    verdict = bg.fallback_verdict(failed, "后台任务agent 异常")
     assert verdict.status == "failed"
     assert any("退出码 3" in item for item in verdict.errors)
-    assert "监控 agent 异常" in verdict.errors
+    assert "后台任务agent 异常" in verdict.errors
 
     timeout = StubTask()
     timeout.exit_code = None
     verdict = bg.fallback_verdict(timeout, "超过上限仍未结束")
     assert verdict.status == "timeout"
 
+    # 任务自己打印了 [TASK_FAILED]，即使退出码是 0，也不能报成功
+    marked_failed = StubTask()
+    marked_failed.exit_code = 0
+    marked_failed.done_marker = "TASK_FAILED"
+    verdict = bg.fallback_verdict(marked_failed, "")
+    assert verdict.status == "failed"
+    assert any("TASK_FAILED" in item for item in verdict.errors)
+
     result = bg.make_result(ok, bg.fallback_verdict(ok, ""), source="fallback")
     assert result.task_id == "bg-99" and result.exit_code == 0
     assert result.report_path is None  # 由 manager._finalize 落盘时再填
+
+
+def test_done_marker_survives_split_chunks() -> None:
+    """日志分块读到 [TASK_ / DONE] 时，完成标记仍然要识别出来。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)
+        task = bg.BackgroundTask(
+            task_id="bg-01",
+            name="分块标记",
+            command="python x.py",
+            cwd=path,
+            log_path=path / "bg-01.log",
+        )
+        task._append_output("[TASK_")
+        assert task.done_marker is None
+        task._append_output("DONE] 完成")
+        assert task.done_marker == "TASK_DONE"
 
 
 def test_render_report_and_notification() -> None:
@@ -229,6 +265,41 @@ def test_render_report_and_notification() -> None:
     assert "不要把它当成用户新提的需求" in prompt
 
 
+def test_save_task_script() -> None:
+    """复杂逻辑脚本：只允许 .py、不能越界、空内容/超长要拒绝。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        scripts = Path(tmp) / "scripts"
+        path = demo.save_task_script(
+            "clean_data.py",
+            "print('hello')\n",
+            scripts_dir=scripts,
+        )
+        assert path == (scripts / "clean_data.py").resolve()
+        assert "print('hello')" in path.read_text(encoding="utf-8")
+
+        for bad_name in ("../evil.py", "evil.txt", "", ".hidden.py"):
+            try:
+                demo.save_task_script(bad_name, "print(1)", scripts_dir=scripts)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"非法脚本名应被拒绝：{bad_name!r}")
+
+        try:
+            demo.save_task_script("empty.py", "   ", scripts_dir=scripts)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("空脚本内容应被拒绝")
+
+        try:
+            demo.save_task_script("big.py", "print(1)", scripts_dir=scripts, max_chars=5)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("超长脚本应被拒绝")
+
+
 def test_long_task_hint() -> None:
     """关键词只做提醒；短任务不能命中。"""
     hint = demo.long_task_hint("帮我批量处理 500 个文件，预计要十几分钟")
@@ -240,11 +311,11 @@ def test_long_task_hint() -> None:
 
 
 # ============================================================
-# 二、CreateProcess 与日志
+# 二、跨平台启动器与日志
 # ============================================================
 
 
-def test_create_process_and_log() -> None:
+def test_launch_process_and_log() -> None:
     """stdout/stderr 落同一份日志，退出码能读对，结束后 PID 不存在。"""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)
@@ -254,22 +325,49 @@ def test_create_process_and_log() -> None:
         )
         try:
             assert proc.pid > 0
-            assert win.pid_alive(proc.pid, proc.creation_time_ns)
+            assert launcher.pid_alive(proc.pid)
             status = _wait(proc)
             assert status.exit_code == 3
-            assert not win.pid_alive(proc.pid, proc.creation_time_ns)
+            assert not launcher.pid_alive(proc.pid)
 
             text = (path / "test.log").read_text(encoding="utf-8")
             assert "hello-out" in text and "hello-err" in text
         finally:
-            proc.close()
+            proc.terminate()
+
+
+def test_venv_python_pid_matches_child() -> None:
+    """报告 PID 必须等于脚本里的 os.getpid()；同时仍能 import venv 依赖。
+
+    Windows venv 的 python.exe 是 launcher，会再启动 base 解释器；这里验证
+    process_launcher 已经改成直接启动 base 解释器（并设置 __PYVENV_LAUNCHER__），
+    所以只有一个进程，PID 一致，sys.prefix 仍然是 venv。
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)
+        proc = _spawn(
+            path,
+            "import os, sys; print('PID=' + str(os.getpid()), flush=True); "
+            "print('PREFIX=' + sys.prefix, flush=True); "
+            "import agents; print('AGENTS_OK', flush=True)",
+            name="pid.log",
+        )
+        try:
+            assert _wait(proc).exit_code == 0
+            text = (path / "pid.log").read_text(encoding="utf-8")
+            assert f"PID={proc.pid}" in text
+            assert text.count("PID=") == 1  # 没有 launcher 再拉一个子进程
+            assert str(Path(sys.prefix)) in text
+            assert "AGENTS_OK" in text
+        finally:
+            proc.terminate()
 
 
 def test_pid_alive_bad_and_current_pid() -> None:
     """当前进程活着；不存在的 PID 返回 False。"""
-    assert win.pid_alive(os.getpid()) is True
-    assert win.pid_alive(99_999_999) is False
-    assert win.pid_alive(0) is False
+    assert launcher.pid_alive(os.getpid()) is True
+    assert launcher.pid_alive(99_999_999) is False
+    assert launcher.pid_alive(0) is False
 
 
 def test_log_tailer_keeps_partial_line() -> None:
@@ -278,7 +376,7 @@ def test_log_tailer_keeps_partial_line() -> None:
         path = Path(tmp) / "tail.log"
         path.write_bytes("第一行\n第二".encode("utf-8"))
 
-        tailer = win.LogTailer(path)
+        tailer = launcher.LogTailer(path)
         assert tailer.read_new() == "第一行\n"
 
         with path.open("ab") as handle:
@@ -296,7 +394,7 @@ def test_read_log_tail_supports_gbk() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "gbk.log"
         path.write_bytes("中文错误信息\n".encode("gbk"))
-        assert "中文错误信息" in win.read_log_tail(path, 100)
+        assert "中文错误信息" in launcher.read_log_tail(path, 100)
 
 
 # ============================================================
@@ -304,74 +402,71 @@ def test_read_log_tail_supports_gbk() -> None:
 # ============================================================
 
 
-def test_background_task_poll() -> None:
-    """增量日志、完成标记、退出码、元数据要一起正确。"""
+def test_background_task_start_and_poll() -> None:
+    """进程由 task.start() 启动；增量日志、完成标记、退出码、元数据要正确。"""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)
-        proc = _spawn(
-            path,
-            "import time; print('[START]', flush=True); time.sleep(0.3); "
-            "print('[TASK_DONE] ok', flush=True)",
-            name="bg-01.log",
-        )
         task = bg.BackgroundTask(
             task_id="bg-01",
             name="日志测试",
-            command="python -c ...",
-            process=proc,
+            command=_python_command(
+                "import time; print('[START]', flush=True); time.sleep(0.3); "
+                "print('[TASK_DONE] ok', flush=True)"
+            ),
+            cwd=path,
+            log_path=path / "bg-01.log",
         )
-        try:
-            deadline = time.monotonic() + 10
-            while not task.finished and time.monotonic() < deadline:
-                task.poll()
-                time.sleep(0.05)
+        assert task.started is False and task.pid == 0
+        task.start()
+        assert task.started is True and task.pid > 0
 
-            assert task.finished is True
-            assert task.exit_code == 0
-            assert task.status == "success"
-            assert task.done_marker == "TASK_DONE"
+        deadline = time.monotonic() + 10
+        while not task.finished and time.monotonic() < deadline:
+            task.poll()
+            time.sleep(0.05)
 
-            output = task.take_output()
-            assert "[START]" in output
-            assert "[TASK_DONE] ok" in output
-            assert task.output_chars >= len(output)
+        assert task.finished is True
+        assert task.exit_code == 0
+        assert task.status == "success"
+        assert task.done_marker == "TASK_DONE"
 
-            meta = task.meta()
-            assert meta["id"] == "bg-01"
-            assert meta["pid"] == proc.pid
-            assert meta["exit_code"] == 0
-            assert meta["status"] == "success"
-        finally:
-            proc.close()
+        output = task.take_output()
+        assert "[START]" in output
+        assert "[TASK_DONE] ok" in output
+        assert task.output_chars >= len(output)
+
+        meta = task.meta()
+        assert meta["id"] == "bg-01"
+        assert meta["pid"] == task.pid
+        assert meta["started"] is True
+        assert meta["exit_code"] == 0
+        assert meta["status"] == "success"
 
 
 def test_manager_finalize_writes_report() -> None:
-    """收尾要写出报告/元数据、关闭句柄、把任务从 active 里移除。"""
+    """无 agent 的确定性模式：启动、监控、报告、元数据、清理都要正确。"""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         manager = bg.BackgroundTaskManager(
             root,
             model=None,
-            monitor_factory=None,
+            agent_factory=None,
             router=None,
         )
-        task = manager.launch(
-            "收尾测试",
-            _python_command("print('done', flush=True)"),
-        )
-        assert task.task_id == "bg-01"
-        assert (manager.dir / "bg-01.log").is_file()
-        assert (manager.dir / "bg-01.json").is_file()
 
-        async def scenario() -> None:
-            assert await manager._wait_until_finished(task, 10)
-            verdict = bg.fallback_verdict(task, "")
-            result = bg.make_result(task, verdict, source="fallback")
-            manager._finalize(task, result)
+        async def scenario() -> bg.BackgroundTask:
+            task = await manager.launch(
+                "收尾测试",
+                _python_command("print('done', flush=True)"),
+            )
+            deadline = time.monotonic() + 10
+            while task.report is None and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            return task
 
-        asyncio.run(scenario())
-
+        task = asyncio.run(scenario())
         assert task.report is not None
+        assert task.report.source == "fallback"
         assert manager.active_tasks() == []
         report = manager.dir / "bg-01-report.md"
         assert report.is_file()
@@ -381,9 +476,18 @@ def test_manager_finalize_writes_report() -> None:
         assert meta["finished"] is True
         assert meta["report"].endswith("bg-01-report.md")
 
+        # 新进程/新 manager 不应该再从 bg-01 开始，否则会覆盖上一轮日志与报告
+        manager2 = bg.BackgroundTaskManager(
+            root,
+            model=None,
+            agent_factory=None,
+            router=None,
+        )
+        assert manager2._counter == 1
 
-def test_monitor_orchestration_and_delivery() -> None:
-    """监控 agent 提前返回也不算完成：编排层会等进程真的结束再投递。"""
+
+def test_background_agent_starts_and_delivers() -> None:
+    """单个后台任务agent：先 start_process，再监控；编排层复核进程真的结束。"""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         inbox: asyncio.Queue[bg.InboxEvent] = asyncio.Queue()
@@ -392,16 +496,18 @@ def test_monitor_orchestration_and_delivery() -> None:
         manager = bg.BackgroundTaskManager(
             root,
             model=object(),
-            monitor_factory=lambda model, task: SimpleNamespace(name="假监控agent"),
+            agent_factory=lambda model, task: SimpleNamespace(name="假后台任务agent"),
             router=router,
+            start_timeout=5,
         )
 
         real_run = bg.Runner.run
 
         async def fake_run(agent: Any, prompt: str, **kwargs: Any) -> Any:
-            # 故意在进程还没结束时就说“成功”，验证编排层会复核 PID
+            # 模拟 agent 的第一步 start_process：真正启动进程，然后“提前”返回成功
+            manager.tasks["bg-01"].start()
             return SimpleNamespace(
-                final_output='{"status":"success","summary":"假监控说完成了",'
+                final_output='{"status":"success","summary":"假 agent 说完成了",'
                 '"highlights":["x"],"errors":[]}'
             )
 
@@ -409,7 +515,7 @@ def test_monitor_orchestration_and_delivery() -> None:
         try:
 
             async def scenario() -> bg.BackgroundResult:
-                manager.launch(
+                await manager.launch(
                     "监控测试",
                     _python_command("import time; print('run', flush=True); time.sleep(0.4)"),
                 )
@@ -423,10 +529,45 @@ def test_monitor_orchestration_and_delivery() -> None:
             bg.Runner.run = real_run  # type: ignore[assignment]
 
         assert result.status == "success"
-        assert result.source == "monitor_agent"
-        assert result.summary == "假监控说完成了"
+        assert result.source == "background_agent"
+        assert result.summary == "假 agent 说完成了"
         assert manager.active_tasks() == []
         assert (manager.dir / "bg-01-report.md").is_file()
+
+
+def test_agent_without_start_is_cleaned_up() -> None:
+    """agent 没调用 start_process → launch 报错，任务被清理，不卡住主循环。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        manager = bg.BackgroundTaskManager(
+            root,
+            model=object(),
+            agent_factory=lambda model, task: SimpleNamespace(name="不启动的假agent"),
+            router=None,
+            start_timeout=0.2,
+        )
+
+        real_run = bg.Runner.run
+
+        async def fake_run(agent: Any, prompt: str, **kwargs: Any) -> Any:
+            return SimpleNamespace(final_output="")
+
+        bg.Runner.run = fake_run  # type: ignore[assignment]
+        try:
+
+            async def scenario() -> None:
+                try:
+                    await manager.launch("不会启动", _python_command("print('x')"))
+                except RuntimeError:
+                    return
+                raise AssertionError("agent 没有启动进程时，launch 应该报错")
+
+            asyncio.run(scenario())
+        finally:
+            bg.Runner.run = real_run  # type: ignore[assignment]
+
+        assert manager.active_tasks() == []
+        assert manager.get("bg-01") is None
 
 
 # ============================================================
@@ -489,10 +630,12 @@ def test_run_session_reset_skips_model() -> None:
         saved = (
             demo.WORKSPACE,
             demo.BACKGROUND_DIR,
+            demo.SCRIPTS_DIR,
             demo.SESSION_DB,
         )
         demo.WORKSPACE = root / "workspace"
         demo.BACKGROUND_DIR = demo.WORKSPACE / "background"
+        demo.SCRIPTS_DIR = demo.WORKSPACE / "scripts"
         demo.SESSION_DB = demo.WORKSPACE / "session.db"
 
         real_config = demo.OpenAIConfig
@@ -525,7 +668,7 @@ def test_run_session_reset_skips_model() -> None:
                 demo.print = real_print  # type: ignore[assignment]
             else:
                 del demo.print
-            demo.WORKSPACE, demo.BACKGROUND_DIR, demo.SESSION_DB = saved
+            demo.WORKSPACE, demo.BACKGROUND_DIR, demo.SCRIPTS_DIR, demo.SESSION_DB = saved
 
         assert code == 0
 
@@ -546,15 +689,19 @@ def main() -> None:
         test_extract_json_object,
         test_parse_verdict,
         test_fallback_verdict_and_result,
+        test_done_marker_survives_split_chunks,
         test_render_report_and_notification,
+        test_save_task_script,
         test_long_task_hint,
-        test_create_process_and_log,
+        test_launch_process_and_log,
+        test_venv_python_pid_matches_child,
         test_pid_alive_bad_and_current_pid,
         test_log_tailer_keeps_partial_line,
         test_read_log_tail_supports_gbk,
-        test_background_task_poll,
+        test_background_task_start_and_poll,
         test_manager_finalize_writes_report,
-        test_monitor_orchestration_and_delivery,
+        test_background_agent_starts_and_delivers,
+        test_agent_without_start_is_cleaned_up,
         test_delivery_router_busy_then_idle,
         test_router_requires_inbox,
         test_run_session_reset_skips_model,

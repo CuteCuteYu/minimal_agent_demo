@@ -14,3 +14,6 @@ workspace_guard_test/
 workspace_unit_test/
 run.log
 .run.lock
+
+# 运行时产物（interrupted_demo）：被打断时生成，下一次启动作为历史
+interrupted_demo/interrupt.md

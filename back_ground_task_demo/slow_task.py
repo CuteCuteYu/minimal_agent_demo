@@ -5,7 +5,7 @@ demo 里主 agent 会这样启动它：
     python slow_task.py --seconds 30 --steps 6
 
 它被 CreateProcess 启动后，stdout/stderr 直接写进
-``workspace/background/bg-NN.log``；监控 agent 通过日志和 PID 判断它是否结束。
+``workspace/background/bg-NN.log``；后台任务agent 通过日志和 PID 判断它是否结束。
 
 退出码：0 = 成功（输出 ``[TASK_DONE]``）；2 = 故意失败（输出 ``[TASK_FAILED]``）。
 """
@@ -61,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[{index}/{steps}] 正在处理第 {index} 段（本段 {per_step:.1f} 秒）", flush=True)
         time.sleep(per_step)
 
-        # 中途失败：让监控 agent 有机会看到 [TASK_FAILED] 和退出码 2
+        # 中途失败：让后台任务agent 有机会看到 [TASK_FAILED] 和退出码 2
         if args.fail and index == max(1, steps // 2):
             print(
                 f"[TASK_FAILED] 第 {index} 段处理失败（这是 --fail 模拟的错误）",

@@ -9,7 +9,7 @@
 Windows 上取值优先级为 **注册表里持久化的设置 > 进程环境变量**：进程环境只是
 启动那一刻的快照，刚改过的模型名可能还没同步到当前终端。
 
-这个 demo 有三个地方会创建 agent（主 agent + 每个后台任务一个监控 agent），
+这个 demo 有两类会创建 agent 的地方（主 agent + 每个后台任务一个后台任务agent），
 所以 ``build_model`` 返回的模型对象会被所有 agent 共用；兼容网关一般只实现
 ``/chat/completions``，这里把 SDK 默认通道切过去，并关闭 tracing。
 """
@@ -130,5 +130,5 @@ def build_model(config: OpenAIConfig) -> OpenAIChatCompletionsModel:
     set_default_openai_api("chat_completions")
     set_tracing_disabled(True)
 
-    # 每个 Agent 都显式拿这个 model，保证主 agent / 监控 agent 走同一条兼容通道
+    # 每个 Agent 都显式拿这个 model，保证主 agent / 后台任务agent 走同一条兼容通道
     return OpenAIChatCompletionsModel(model=config.model, openai_client=client)

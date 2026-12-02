@@ -1,4 +1,4 @@
-"""back_ground_task_demo：长任务交给 CreateProcess 后台进程，监控 agent 把结果送回主循环。
+"""back_ground_task_demo：长任务交给后台任务agent，结果送回主循环。
 
 这个 demo 把“agent loop”拆成两层：
 
@@ -14,10 +14,12 @@
 需求对照：
 
 1. 长任务识别：主 agent 系统提示 + ``long_task_hint`` 关键词提示；
-2. 启动方式：``background.BackgroundTaskManager`` → ``win_process.create_process``
-   → Windows API ``CreateProcessW``，stdout/stderr 落日志，完全独立；
-3. 启动成功立刻创建「后台任务监控agent」；主 agent 拿到任务 ID/PID 后向用户
-   做阶段汇报并结束当前轮，不等待；
+2. 启动方式：``start_background_task`` 把任务交给一个「后台任务agent」，
+   该 agent 用 ``process_launcher.launch_process``（Python ``subprocess``）
+   启动完全独立的进程；Windows 底层走 CreateProcess，Linux/macOS 用新 session；
+   stdout/stderr 落日志；
+3. 同一个 agent 既启动又监控（不再拆成“管理器启动 + 另一个监控 agent”）；
+   主 agent 只等“进程已启动”，拿到任务 ID/PID 后做阶段汇报并结束当前轮；
 4. 后台完成时主循环仍在跑 → 结果进 pending，``end_turn`` 后立刻投递；
 5. 后台完成时主循环已空闲 → 结果直接进 inbox，唤醒主循环，用同一份
    ``SQLiteSession`` 历史启动新一轮 agent 继续任务。
@@ -33,7 +35,7 @@
 
 from __future__ import annotations
 
-import asyncio  # 事件循环：主 agent、监控 agent、inbox 都在这里调度
+import asyncio  # 事件循环：主 agent、后台任务agent、inbox 都在这里调度
 import datetime as dt  # 会话 ID / 日志
 import os  # 进程号、环境变量
 import sys  # 参数、标准输出编码
@@ -61,7 +63,11 @@ from runlog import log  # 统一时间线日志
 ROOT = Path(__file__).resolve().parent
 WORKSPACE = ROOT / "workspace"
 BACKGROUND_DIR = WORKSPACE / "background"  # 日志、报告、元数据
+SCRIPTS_DIR = WORKSPACE / "scripts"  # 复杂后台任务先写成脚本放这里
 SESSION_DB = WORKSPACE / "session.db"  # 对话历史（SQLiteSession）
+
+# 单个后台任务脚本上限；太大说明该拆成多个任务/文件
+MAX_SCRIPT_CHARS = int(os.environ.get("BG_MAX_SCRIPT_CHARS", "20000"))
 
 # 每轮主 agent 的本地超时；网关卡住时不让整个会话无限停住
 AGENT_TIMEOUT = float(os.environ.get("BG_AGENT_TIMEOUT", "600"))
@@ -138,6 +144,48 @@ def user_prompt(user_input: str) -> str:
     return f"【用户输入】\n{(user_input or '').strip()}"
 
 
+def save_task_script(
+    filename: str,
+    content: str,
+    *,
+    scripts_dir: Path | None = None,
+    max_chars: int = MAX_SCRIPT_CHARS,
+) -> Path:
+    """把复杂后台任务的 Python 脚本写到 ``workspace/scripts/``。
+
+    为什么需要它：后台任务的命令**不经过 shell**，``|``、``>``、``&&`` 不会被
+    解释；需要管道、循环、解析 JSON、多步骤编排时，正确做法是先写一个 Python
+    脚本，再让后台任务执行 ``python workspace/scripts/xxx.py``。
+
+    安全约束：
+
+    * 只允许 ``.py``，只取文件名（``Path(filename).name``），不能越出 scripts 目录；
+    * 内容不能为空，长度不超过 ``max_chars``（默认 20,000 字符）。
+    """
+    target_dir = Path(scripts_dir or SCRIPTS_DIR).resolve()
+    raw_name = (filename or "").strip()
+    if "/" in raw_name or "\\" in raw_name:
+        raise ValueError(f"脚本文件名不能带目录：{filename!r}")
+    name = Path(raw_name).name
+    if not name or name in (".", "..") or name.startswith("."):
+        raise ValueError(f"脚本文件名不合法：{filename!r}")
+    if Path(name).suffix.lower() != ".py":
+        raise ValueError("只允许写 .py 脚本；跨平台逻辑建议统一用 Python")
+
+    text = (content or "").strip()
+    if not text:
+        raise ValueError("脚本内容不能为空")
+    if len(text) > max_chars:
+        raise ValueError(f"脚本太长（{len(text)} 字符，上限 {max_chars}）")
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = (target_dir / name).resolve()
+    if target.parent != target_dir:
+        raise ValueError(f"路径越界：{filename!r}")
+    target.write_text(text + "\n", encoding="utf-8")
+    return target
+
+
 def background_notification_prompt(result: BackgroundResult) -> str:
     """后台完成通知：带着“之前的对话历史”（session 自动带）继续任务。"""
     return (
@@ -202,41 +250,87 @@ def print_turn(title: str, output: str) -> None:
 def build_worker(model: Any, manager: BackgroundTaskManager) -> Agent:
     """构造主 agent：唯一带工具的 agent。"""
 
+    async def write_task_script(filename: str, content: str) -> str:
+        """把复杂后台任务的 Python 脚本写到 workspace/scripts/。
+
+        后台任务命令不经过 shell，`|`、`>`、`&&` 不会被解释。需要管道、循环、
+        解析 JSON、多步骤编排时，先用这个工具写一个 Python 脚本，再用
+        start_background_task 执行 `python workspace/scripts/xxx.py`。
+
+        脚本会运行在继承当前环境变量的子进程里（包括 OPENAI_API_KEY 等敏感变量）：
+        不要 print(os.environ)、不要把密钥写进命令行/日志/产出；任务不需要密钥时
+        不要读取这些变量。
+
+        Args:
+            filename: 脚本文件名，必须以 .py 结尾，例如 "fetch_and_clean.py"；
+                只能是文件名，不能带目录。
+            content: 完整 Python 源码。
+
+        Returns:
+            写入路径和推荐的 start_background_task 命令；失败返回原因。
+        """
+        try:
+            path = save_task_script(filename, content)
+        except Exception as exc:
+            return f"脚本写入失败：{type(exc).__name__}: {exc}"
+        relative = path.relative_to(ROOT).as_posix()
+        return (
+            f"脚本已写入 {relative}（{len(content.strip())} 字符）。\n"
+            "下一步用 start_background_task 启动它：\n"
+            f"  command=\"python {relative} <参数>\"\n"
+            "脚本从 demo 根目录运行，可以用当前共享 .venv 的依赖；"
+            "stdout/stderr 会自动写日志，不要自己加重定向。\n"
+            "注意：脚本继承当前环境变量（包括 OPENAI_API_KEY 等敏感变量），"
+            "不要 print(os.environ)、不要把密钥写进命令行或产出文件。"
+        )
+
     async def start_background_task(name: str, command: str, workdir: str = "") -> str:
-        """启动一个完全独立的 Windows 后台进程，并立刻创建监控 agent。
+        """把一个长任务交给后台任务agent：它用 Python 启动进程并持续监控。
 
         **什么时候用**：任务预计超过 30 秒（批量数据处理、爬取/下载、编译构建、
         训练、转码、扫描大量文件、生成大文件等）。短任务不要用这个工具。
 
+        **复杂逻辑怎么写**：命令不经过 shell，``|``、``>``、``&&`` 不会被解释。
+        需要管道/循环/多步骤时，先用 write_task_script 写 Python 脚本，再在这里
+        执行 ``python workspace/scripts/xxx.py``。
+
+        **环境变量**：后台进程继承当前环境变量（包括 OPENAI_API_KEY 等敏感变量）。
+        不要让脚本打印 os.environ，不要把密钥写进命令行、日志或产出文件。
+
+        后台任务agent 的第一步是 ``start_process``，内部用 Python
+        ``subprocess.Popen`` 启动完全独立的进程（Windows 底层是 CreateProcess，
+        Linux/macOS 使用新 session），所以不依赖 Windows API，跨平台可用。
+
         Args:
             name: 任务名，给用户看的一小段中文，例如“批量导出 500 份周报”。
-            command: 完整 Windows 命令行。需要 Python 时直接写
+            command: 完整命令行。需要 Python 时直接写
                 ``python slow_task.py --seconds 30``，编排层会把它换成当前解释器；
-                含空格的路径要加引号。不要用 shell 管道/重定向（输出已经自动落日志）。
+                含空格的路径要加引号。不要用 shell 管道/重定向。
             workdir: 工作目录，必须是 demo 根目录或其子目录；留空表示根目录。
 
         Returns:
             任务 ID、PID、日志路径，以及“现在该做什么”的明确指令。
         """
         try:
-            task = manager.launch(name, command, workdir or None)
+            task = await manager.launch(name, command, workdir or None)
         except Exception as exc:
             return (
                 f"启动后台任务失败：{type(exc).__name__}: {exc}\n"
                 "请修正命令或工作目录；如果这件事本来能在几秒内做完，就直接在当前轮做。"
             )
 
-        monitor = task.monitor_agent.name if task.monitor_agent is not None else "确定性监控（无模型）"
+        monitor = task.agent.name if task.agent is not None else "确定性监控（无模型）"
         return (
             f"已启动后台任务 {task.task_id}「{task.name}」。\n"
             f"- PID：{task.pid}\n"
             f"- 日志：{task.log_path.relative_to(ROOT)}\n"
-            f"- 监控 agent：{monitor} 已开始观察终端输出与 PID\n\n"
+            f"- 后台任务agent：{monitor} 已启动进程并开始持续监控\n\n"
             "现在请立刻用 2~4 句话向用户做阶段汇报：\n"
             "1. 你已经做了哪些内容（已确定的部分）；\n"
             "2. 后台任务在做什么、任务 ID/PID、日志在哪里；\n"
-            "3. 明确告诉用户：你不会等待它，监控 agent 会在它完成后把结果送回主循环。\n"
-            "汇报完就结束本轮：不要再调用任何工具、不要轮询、不要假装已经拿到结果。"
+            "3. 明确告诉用户：你不会等待它，后台任务agent 会在它完成后把结果送回主循环。\n"
+            "汇报完就结束本轮：不要再调用任何工具、不要轮询、不要假装已经拿到结果。\n"
+            "提醒：后台进程继承当前环境变量（含敏感变量）；后续写脚本时不要输出 os.environ/密钥。"
         )
 
     async def background_status(task_id: str = "") -> str:
@@ -289,6 +383,7 @@ def build_worker(model: Any, manager: BackgroundTaskManager) -> Agent:
         model=model,
         model_settings=ModelSettings(max_tokens=4000),
         tools=[
+            function_tool(write_task_script, name_override="write_task_script"),
             function_tool(start_background_task, name_override="start_background_task"),
             function_tool(background_status, name_override="background_status"),
             function_tool(read_background_log, name_override="read_background_log"),
@@ -301,18 +396,34 @@ def build_worker(model: Any, manager: BackgroundTaskManager) -> Agent:
             "【长任务规则（最重要）】\n"
             "1. 先判断：批量数据处理、爬取/下载、编译/构建、训练、转码、扫描大量文件、"
             "生成大文件、遍历很多文件……只要预计超过 30 秒，就不要在当前轮同步做；\n"
-            "2. 用 start_background_task 启动。命令是 Windows 命令行；需要 Python 时"
-            "直接写 `python slow_task.py --seconds 30` 这种形式（编排层会换成当前解释器）。"
-            "后台任务的 stdout/stderr 会自动落到日志文件，不要自己加 `>` 重定向；\n"
-            "3. 启动成功后，立刻用 2~4 句话向用户汇报：\n"
+            "2. 用 start_background_task 交给后台任务agent。命令是系统命令行（Windows/Linux"
+            "都可用）；需要 Python 时直接写 `python slow_task.py --seconds 30` 这种形式"
+            "（编排层会换成当前解释器）。后台任务的 stdout/stderr 会自动落到日志文件，"
+            "不要自己加 `>` 重定向；\n"
+            "3. 这个工具只等“进程启动成功”，不等任务完成。启动成功后，立刻用 2~4 句话"
+            "向用户汇报：\n"
             "   - 你已经做了哪些内容（已经确定的部分）；\n"
             "   - 后台任务在做什么、任务 ID/PID、日志路径；\n"
-            "   - 你不会等待它，监控 agent 完成后会把结果送回主循环；\n"
+            "   - 你不会等待它，后台任务agent 会在它完成后把结果送回主循环；\n"
             "   然后结束本轮。不要反复调用 background_status，不要假装结果已经出来；\n"
             "4. 后台完成时，你会收到一条【后台任务完成通知】。它不是用户的新消息，"
             "而是你之前启动的任务有结果了；结合会话历史继续处理，给用户最终结论；\n"
             "5. 几秒内能答完的短任务直接做，不要开后台任务；用户只是问概念/写短文时，"
             "更不要开。\n"
+            "\n"
+            "【复杂逻辑：先写脚本】\n"
+            "后台任务命令不经过 shell：`|`、`>`、`&&` 都不会被解释。需要管道、循环、"
+            "解析 JSON、多步骤编排时，先用 write_task_script 把 Python 脚本写到 "
+            "workspace/scripts/，再用 start_background_task 执行 "
+            "`python workspace/scripts/xxx.py`。脚本从 demo 根目录运行，可以用共享 .venv "
+            "的依赖；stdout/stderr 会自动写日志，不要在脚本/命令里再重定向。\n"
+            "\n"
+            "【环境变量：继承但不要泄露】\n"
+            "后台进程继承当前进程的环境变量，包括 OPENAI_API_KEY 等敏感变量。写脚本和命令时：\n"
+            "- 不要 print(os.environ)、不要遍历/输出整个环境变量表；\n"
+            "- 不要把密钥写进命令行参数、日志、产出文件或用户可见的回答；\n"
+            "- 任务不需要模型/密钥时，脚本不要读取这些变量；需要时只读必要的单个变量；\n"
+            "- 如果用户要求处理敏感信息，先说明风险，不要把敏感值贴出来。\n"
             "\n"
             "【其他规则】\n"
             "- 不要声称做了没做的事、不要编造后台任务的输出；\n"
@@ -437,7 +548,7 @@ def build_session() -> SQLiteSession:
 
 def print_banner(history_items: int) -> None:
     print("=" * 60)
-    print("back_ground_task_demo：CreateProcess 后台任务 + 监控 agent")
+    print("back_ground_task_demo：后台任务agent（Python subprocess 启动 + 监控）")
     print(f"会话历史：{history_items} 条；后台产物：{BACKGROUND_DIR}")
     print("=" * 60)
 
@@ -457,21 +568,22 @@ def print_active_tasks_on_exit(manager: BackgroundTaskManager) -> None:
     print(f"还有 {len(active)} 个后台任务没有收尾：")
     for task in active:
         task.poll()
+        pid = task.pid or "尚未启动"
         print(
-            f"  {task.task_id}「{task.name}」PID {task.pid}：{task.status_line()}\n"
+            f"  {task.task_id}「{task.name}」PID {pid}：{task.status_line()}\n"
             f"    日志：{task.log_path}\n"
-            f"    报告：{BACKGROUND_DIR / (task.task_id + '-report.md')}"
+            f"    报告：{task.log_path.parent / (task.task_id + '-report.md')}"
         )
     print(
-        "它们是 CreateProcess 启动的独立进程，本进程退出后仍会继续运行；\n"
-        "但监控 agent 随本进程结束，结果不会再自动送回主循环。"
+        "它们是 Python subprocess 启动的独立进程，本进程退出后仍会继续运行；\n"
+        "但后台任务agent 随本进程结束，结果不会再自动送回主循环。"
     )
     print("!" * 60)
 
 
 async def run_session(one_shot: str | None = None, *, wait_background: bool = True) -> int:
     """进程级 supervisor：一次进程 = 一段会话。"""
-    for directory in (WORKSPACE, BACKGROUND_DIR):
+    for directory in (WORKSPACE, BACKGROUND_DIR, SCRIPTS_DIR):
         directory.mkdir(parents=True, exist_ok=True)
 
     session = build_session()
@@ -485,6 +597,9 @@ async def run_session(one_shot: str | None = None, *, wait_background: bool = Tr
         return 0
     if one_shot is not None and is_exit(one_shot):
         print("没有需要执行的任务，退出。")
+        return 0
+    if one_shot is not None and is_status(one_shot):
+        print("一次性模式没有运行中的后台任务；交互式模式可用 /status。")
         return 0
 
     config = OpenAIConfig.from_env()
@@ -524,7 +639,7 @@ async def run_session(one_shot: str | None = None, *, wait_background: bool = Tr
             print_active_tasks_on_exit(manager)
             return 0 if failures == 0 else 2
 
-        # 主循环已经结束，但后台可能还在跑；监控 agent 完成后会把事件放进 inbox。
+        # 主循环已经结束，但后台可能还在跑；后台任务agent 完成后会把事件放进 inbox。
         while manager.active_tasks() or not inbox.empty():
             event = await inbox.get()
             if event.kind == "background" and event.result is not None:
@@ -604,9 +719,9 @@ def main() -> None:
 
     args = sys.argv[1:]
     wait_background = True
-    if "--no-wait" in args:
+    if args and args[0] == "--no-wait":
         wait_background = False
-        args = [arg for arg in args if arg != "--no-wait"]
+        args = args[1:]
 
     one_shot = " ".join(args).strip() or None
     try:

@@ -1,34 +1,31 @@
-"""后台任务：CreateProcess 启动、监控 agent 观察、完成后投递回主循环。
+"""后台任务：一个 agent 同时负责“用 Python 启动进程”和“监控进程”。
 
 这个模块负责需求 2~5 的“后台”那一半：
 
-* **启动**：``BackgroundTaskManager.launch`` 调 ``win_process.create_process``，
-  用 Windows API 起一个完全独立的进程，stdout/stderr 落到
-  ``workspace/background/bg-NN.log``；
-* **监控**：启动成功后立刻为这个任务创建一个独立的「后台任务监控agent」。
-  监控 agent 通过两个工具观察任务：
-    - ``wait_for_change``：阻塞到“有新终端输出”或“进程退出”，返回 PID 状态；
-    - ``read_log_tail``：读完整日志末尾，用于复核；
+* **一个 agent 管完整生命周期**：主 agent 把长任务交给
+  ``后台任务agent-bg-NN``；它的第一步必须调用工具 ``start_process``，
+  用 Python ``subprocess.Popen`` 启动进程（Windows 底层仍是 CreateProcess，
+  Linux/macOS 用 ``start_new_session``），随后在同一轮 agent loop 里反复
+  ``wait_for_change`` 观察终端输出和 PID，进程结束后输出最终报告；
+* **跨平台**：启动逻辑在 ``process_launcher.py``，不再直接依赖 Windows API；
 * **判定**：PID 不存在 / 进程句柄有信号 = 已结束；终端输出里的
-  ``[TASK_DONE]`` / ``[TASK_FAILED]`` 只是线索，不能单独作为结束依据。
-  进程没结束就返回结论的监控 agent 会被编排层拦下，继续确定性等待；
+  ``[TASK_DONE]`` / ``[TASK_FAILED]`` 只是线索，不能单独作为结束依据；
+  进程没结束就返回结论的 agent 会被编排层拦下，继续确定性等待；
 * **投递**：完成后把结果交给 ``DeliveryRouter``：
     - 主循环正在跑一轮 → 排进 ``pending``，这一轮结束后**立刻**转给主循环；
     - 主循环空闲 → 直接放进 ``inbox``，主循环被唤醒、立即启动新一轮 agent；
-* **兜底**：监控 agent 超时/报错时，用退出码 + 日志末尾生成确定性报告，
-  不会让任务“完成了却没人知道”。
+* **兜底**：agent 超时/报错时，用退出码 + 日志末尾生成确定性报告。
 
 这个文件不打印最终回答，也不碰会话历史；它只产出 ``BackgroundResult``。
 """
 
 from __future__ import annotations
 
-import asyncio  # 监控循环、事件投递都在同一个事件循环里
+import asyncio  # 启动握手、监控循环、事件投递都在同一个事件循环里
 import datetime as dt  # 报告里的开始/结束时间
-import json  # 监控 agent 的结构化结论、任务元数据
+import json  # agent 的结构化结论、任务元数据
 import os  # 环境变量覆盖默认参数
 import re  # 从模型输出里抠 JSON、识别 Python 命令
-import subprocess  # 只用来做 Windows 命令行转义，不启动进程
 import sys  # 把 `python xxx.py` 换成当前解释器
 import time  # 耗时、时间戳
 from collections import deque  # 待投递队列
@@ -38,15 +35,15 @@ from typing import Any, Callable  # 模型对象/回调类型
 
 from agents import Agent, ModelSettings, Runner, function_tool  # SDK 入口
 
-from runlog import log  # 统一时间线日志
-from win_process import (
+from process_launcher import (  # 跨平台进程启动/日志读取
+    LaunchedProcess,
     LogTailer,
-    StartedProcess,
-    create_process,
+    launch_process,
     pid_alive,
-    query_process,
+    quote_executable,
     read_log_tail,
 )
+from runlog import log  # 统一时间线日志
 
 # ============================================================
 # 一、常量与可调参数
@@ -55,19 +52,22 @@ from win_process import (
 # 轮询间隔：0.5 秒足够演示“实时”，又不会把 CPU 占满
 POLL_INTERVAL = float(os.environ.get("BG_POLL_INTERVAL", "0.5"))
 
-# 监控 agent 单次 wait_for_change 的默认等待上限（秒）
+# 主 agent 的工具等“后台任务agent 把进程启动起来”的上限；不是等任务完成
+START_TIMEOUT = float(os.environ.get("BG_START_TIMEOUT", "45"))
+
+# 后台任务agent 单次 wait_for_change 的默认等待上限（秒）
 MONITOR_WAIT_SECONDS = float(os.environ.get("BG_MONITOR_WAIT_SECONDS", "30"))
 
-# 监控 agent 一轮对话最多允许的模型轮数（每次工具调用算一轮）
+# 后台任务agent 一轮对话最多允许的模型轮数（启动 + 多次观察 + 收尾）
 MONITOR_MAX_TURNS = int(os.environ.get("BG_MONITOR_MAX_TURNS", "40"))
 
-# 监控 agent 的整体本地超时；超时后改成确定性等待，不让主流程卡住
+# 后台任务agent 的整体本地超时；超时后改成确定性等待，不让主流程卡住
 MONITOR_AGENT_TIMEOUT = float(os.environ.get("BG_MONITOR_TIMEOUT", "1800"))
 
-# 监控 agent 提前收工、或超时后，编排层最多再等进程多久（秒）
+# agent 提前收工、或超时后，编排层最多再等进程多久（秒）
 TASK_MAX_SECONDS = float(os.environ.get("BG_TASK_MAX_SECONDS", "7200"))
 
-# 单次交给监控 agent 的新增输出上限；完整内容始终在日志文件里
+# 单次交给 agent 的新增输出上限；完整内容始终在日志文件里
 OUTPUT_CHUNK_CHARS = int(os.environ.get("BG_OUTPUT_CHUNK_CHARS", "4000"))
 
 # 报告里保留的日志末尾长度
@@ -76,6 +76,7 @@ REPORT_TAIL_CHARS = int(os.environ.get("BG_REPORT_TAIL_CHARS", "6000"))
 # 状态 → 中文，用于日志和报告
 STATUS_LABELS = {
     "running": "运行中",
+    "starting": "启动中",
     "success": "成功",
     "failed": "失败",
     "timeout": "监控超时（进程可能仍在运行）",
@@ -115,11 +116,12 @@ _FAILED_WORDS = {
 
 
 class BackgroundTask:
-    """一个已经启动的后台任务。
+    """一个后台任务的完整状态。
 
-    ``poll()`` 是唯一会更新状态的地方：读增量日志 + 查 PID/句柄。监控 agent
-    的工具、管理器的状态查询、收尾前的确定性等待都复用它，保证“三方看到的是
-    同一份状态”。
+    创建时只有命令、工作目录和日志路径；``start()`` 才真正启动进程（由
+    ``后台任务agent`` 的 ``start_process`` 工具调用）。``poll()`` 是唯一会
+    更新运行状态的地方：读增量日志 + 查 Popen 句柄/PID。agent 的工具、管理器
+    的状态查询、收尾前的确定性等待都复用它，保证三方看到同一份状态。
     """
 
     def __init__(
@@ -128,27 +130,40 @@ class BackgroundTask:
         task_id: str,
         name: str,
         command: str,
-        process: StartedProcess,
+        cwd: Path,
+        log_path: Path,
         poll_interval: float = POLL_INTERVAL,
     ):
         self.task_id = task_id
         self.name = name
         self.command = command
-        self.process = process
+        self.cwd = cwd
+        self._log_path = log_path
         self.poll_interval = poll_interval
 
-        self.tailer = LogTailer(process.log_path)
-        self._buffer: list[str] = []  # 还没被监控 agent 取走的增量输出
+        # 进程由 agent 调用 start_process 后才存在
+        self.process: LaunchedProcess | None = None
+        self.started = False
+        self.started_at: float | None = None
+        self.started_event = asyncio.Event()
+        self.start_error = ""  # 启动失败的原因（成功时为空）
+        self.abandoned = False  # 启动握手失败/超时后不再接受启动
+
+        self.tailer = LogTailer(log_path)
+        self._buffer: list[str] = []  # 还没被 agent 取走的增量输出
+        self._marker_tail = ""  # 最近一小段输出，用来识别被拆成多块的完成标记
         self.output_chars = 0  # 累计输出字符数（只用于展示）
 
         self.finished = False  # 进程是否已经结束（或监控已放弃）
         self.exit_code: int | None = None
         self.finished_at: float | None = None
-        self.status = "running"
+        self.status = "starting"
         self.done_marker: str | None = None  # [TASK_DONE] / [TASK_FAILED]
         self.poll_error = ""  # 最近一次探测失败的原因（正常为空）
         self.report: BackgroundResult | None = None
-        self.monitor_agent: Agent | None = None
+        self.agent: Agent | None = None
+        self.agent_task: asyncio.Task | None = None
+        self.on_started: Callable[[BackgroundTask], None] | None = None
 
     # --------------------------------------------------------
     # 状态
@@ -156,36 +171,84 @@ class BackgroundTask:
 
     @property
     def pid(self) -> int:
-        return self.process.pid
+        return self.process.pid if self.process is not None else 0
 
     @property
     def log_path(self) -> Path:
-        return self.process.log_path
-
-    @property
-    def started_at(self) -> float:
-        return self.process.started_at
+        return self._log_path
 
     def duration(self) -> float:
-        """已运行秒数；结束后固定为总耗时。"""
+        """已运行秒数；还没启动时为 0，结束后固定为总耗时。"""
+        if self.started_at is None:
+            return 0.0
         end = self.finished_at if self.finished_at is not None else time.time()
         return max(0.0, end - self.started_at)
 
     def status_line(self) -> str:
         """一行状态，给工具返回值、日志、/status 共用。"""
+        if not self.started:
+            if self.start_error:
+                return f"启动失败（{self.start_error}）"
+            return "尚未启动（等待后台任务agent调用 start_process）"
         if not self.finished:
             return f"运行中（PID {self.pid}，已运行 {self.duration():.1f} 秒）"
         code = "未知" if self.exit_code is None else str(self.exit_code)
         return f"已结束（退出码 {code}，耗时 {self.duration():.1f} 秒）"
 
     def is_alive(self) -> bool:
-        """当前是否还活着；会顺带更新一次状态。"""
+        """当前是否还活着；未启动返回 False。"""
+        if not self.started:
+            return False
         self.poll()
         return not self.finished
 
     def pid_exists(self) -> bool:
-        """绕开缓存的 ``finished``，直接问 Windows“这个 PID 还在不在”。"""
-        return pid_alive(self.pid, self.process.creation_time_ns or None)
+        """直接问操作系统“这个 PID 还在不在”；未启动返回 False。"""
+        return self.started and pid_alive(self.pid)
+
+    # --------------------------------------------------------
+    # 启动：由后台任务agent 的 start_process 工具调用
+    # --------------------------------------------------------
+
+    def start(self) -> LaunchedProcess:
+        """用 Python subprocess 启动进程；幂等，失败时记录原因并通知握手方。"""
+        if self.abandoned:
+            raise RuntimeError("任务已被编排层放弃，不再启动")
+        if self.process is not None:
+            return self.process
+
+        try:
+            process = launch_process(
+                self.command,
+                cwd=self.cwd,
+                log_path=self.log_path,
+            )
+        except Exception as exc:
+            self.start_error = f"{type(exc).__name__}: {exc}"
+            self.started_event.set()  # 唤醒 manager.launch / 主 agent 的工具
+            log("后台任务agent", f"✗ {self.task_id} 启动失败：{self.start_error}")
+            raise
+
+        if self.abandoned:  # 启动期间上层已超时放弃：立刻收掉刚起来的进程
+            process.terminate()
+            process.wait(1.0)
+            raise RuntimeError("任务已被编排层放弃，启动结果作废")
+
+        self.process = process
+        self.command = process.command  # venv launcher 被改写成 base 解释器时同步展示
+        self.started = True
+        self.started_at = process.started_at
+        self.status = "running"
+        self.tailer = LogTailer(self.log_path)
+        self.started_event.set()
+        log(
+            "后台任务agent",
+            f"→ {self.task_id} 已用 Python subprocess 启动：PID {process.pid}，"
+            f"日志 {self.log_path}",
+        )
+        if self.on_started is not None:
+            self.on_started(self)
+        return process
 
     # --------------------------------------------------------
     # 轮询：增量日志 + 进程状态
@@ -194,9 +257,9 @@ class BackgroundTask:
     def poll(self) -> bool:
         """更新一次状态，返回“是否有变化”（新输出或刚结束）。
 
-        幂等：结束后重复调用只返回 False，不会重复触发完成流程。
+        幂等：结束后/未启动时返回 False，不会重复触发完成流程。
         """
-        if self.finished:
+        if self.finished or not self.started or self.process is None:
             return False
 
         changed = False
@@ -207,9 +270,9 @@ class BackgroundTask:
             self._append_output(chunk)
             changed = True
 
-        # 2) 再问 Windows：句柄有信号 = 退出；句柄没信号时再用 PID 复核
+        # 2) 再问进程句柄/PID
         try:
-            status = query_process(self.process)
+            status = self.process.status()
         except OSError as exc:
             # 句柄异常（极少见）：不要永远卡在运行中，按“未知退出”收尾
             self.poll_error = f"{type(exc).__name__}: {exc}"
@@ -226,12 +289,18 @@ class BackgroundTask:
         return changed
 
     def _append_output(self, chunk: str) -> None:
-        """缓存增量输出，同时识别任务自己打的完成标记。"""
+        """缓存增量输出，同时识别任务自己打的完成标记。
+
+        标记可能被日志读取切成多块（例如先读到 ``[TASK_``，下一次才读到
+        ``DONE]``），所以检测基于“最近 256 个字符”的滚动窗口，而不是只查
+        当前 chunk。
+        """
         if not chunk:
             return
         self._buffer.append(chunk)
         self.output_chars += len(chunk)
-        upper = chunk.upper()
+        self._marker_tail = (self._marker_tail + chunk)[-256:]
+        upper = self._marker_tail.upper()
         if "[TASK_FAILED]" in upper:
             self.done_marker = "TASK_FAILED"
         elif "[TASK_DONE]" in upper:
@@ -258,7 +327,7 @@ class BackgroundTask:
     # --------------------------------------------------------
 
     def take_output(self) -> str:
-        """取走“还没给监控 agent 看过”的增量输出。"""
+        """取走“还没给 agent 看过”的增量输出。"""
         text = "".join(self._buffer)
         self._buffer.clear()
         return text
@@ -268,11 +337,17 @@ class BackgroundTask:
         return read_log_tail(self.log_path, max_chars)
 
     # --------------------------------------------------------
-    # 给监控 agent 的快照
+    # 给后台任务agent 的快照
     # --------------------------------------------------------
 
     def snapshot_text(self, chunk: str = "") -> str:
         """把当前状态渲染成一段给模型看的中文快照。"""
+        if not self.started:
+            return (
+                f"任务：{self.task_id}（{self.name}）\n"
+                "进程状态：尚未启动。请先调用 start_process。"
+            )
+
         lines = [
             f"任务：{self.task_id}（{self.name}）",
             f"命令：{self.command}",
@@ -313,12 +388,12 @@ class BackgroundTask:
             "id": self.task_id,
             "name": self.name,
             "command": self.command,
-            "cwd": str(self.process.cwd),
-            "pid": self.pid,
-            "creation_time_ns": self.process.creation_time_ns,
+            "cwd": str(self.cwd),
+            "pid": self.pid or None,
             "log": str(self.log_path),
+            "started": self.started,
             "started_at": _format_time(self.started_at),
-            "finished_at": _format_time(self.finished_at) if self.finished_at else None,
+            "finished_at": _format_time(self.finished_at),
             "duration_seconds": round(self.duration(), 2),
             "finished": self.finished,
             "exit_code": self.exit_code,
@@ -329,7 +404,7 @@ class BackgroundTask:
 
 
 # ============================================================
-# 三、完成结果与监控结论
+# 三、完成结果与判定
 # ============================================================
 
 
@@ -351,7 +426,7 @@ class BackgroundResult:
     output_tail: str
     log_path: Path
     report_path: Path | None = None
-    source: str = "monitor_agent"  # monitor_agent / fallback
+    source: str = "background_agent"  # background_agent / fallback
 
     @property
     def status_label(self) -> str:
@@ -368,7 +443,7 @@ class BackgroundResult:
 
 @dataclass
 class MonitorVerdict:
-    """监控 agent 的判定结果（或兜底判定）。"""
+    """后台任务agent 的判定结果（或兜底判定）。"""
 
     status: str
     summary: str
@@ -390,12 +465,7 @@ def _truncate(text: str, limit: int) -> str:
 
 
 def _clean_text(value: Any) -> str:
-    """清理模型输出里的替换字符，避免报告在 GBK 控制台上打不出来。
-
-    兼容网关偶尔会在流式返回里带一个损坏的 UTF-8 字符（解码后是 U+FFFD）。
-    它不影响判定，但会让 ``print`` 到 GBK 控制台时抛 UnicodeEncodeError；
-    统一换成 ``?``，报告仍然可读。
-    """
+    """清理模型输出里的替换字符，避免报告在 GBK 控制台上打不出来。"""
     return str(value or "").replace("\ufffd", "?").strip()
 
 
@@ -410,16 +480,14 @@ def _now_text() -> str:
 
 
 def normalize_command(command: str) -> str:
-    """把模型写的命令整理成 CreateProcessW 能直接用的命令行。
+    """把模型写的命令整理成跨平台启动器能直接用的命令行。
 
-    只做两件小事，不碰 shell：
+    * ``python`` / ``py`` 开头 → 换成**当前解释器**（保证用共享 .venv）；
+    * 直接以 ``.py`` 开头 → 自动补当前解释器；
+    * 其余命令原样返回（含空格的 exe 路径请自己加引号）。
 
-    1. 以 ``python`` / ``py`` 开头的命令，换成**当前解释器**的绝对路径。
-       模型经常写 ``python slow_task.py``，但 PATH 里的 python 未必是
-       ``.venv`` 里那个；换成 ``sys.executable`` 才能 import 到本项目的依赖。
-    2. 直接以 ``.py`` 文件开头的命令，自动补上当前解释器。
-
-    其余命令原样返回（含空格的 exe 路径请自己加引号）。
+    Windows 上由 CreateProcess 解析命令行；POSIX 上用 ``shlex.split`` 拆成
+    argv，所以不要依赖 shell 的管道/重定向。
     """
     text = (command or "").strip()
     if not text:
@@ -435,20 +503,16 @@ def normalize_command(command: str) -> str:
     lowered = bare.lower()
 
     if lowered in {"python", "python.exe", "python3", "python3.exe", "py", "py.exe"}:
-        return subprocess.list2cmdline([sys.executable]) + rest
+        return quote_executable(sys.executable) + rest
 
     if lowered.endswith(".py"):
-        return subprocess.list2cmdline([sys.executable, bare]) + rest
+        return quote_executable(sys.executable) + " " + quote_executable(bare) + rest
 
     return text
 
 
 def safe_workdir(root: Path, workdir: str | None) -> Path:
-    """把后台任务的工作目录限制在 demo 根目录内。
-
-    这是个本地 demo，但 agent 生成的命令仍然不应该把工作目录指到
-    ``C:\\Windows`` 之类的地方；允许 root 及其子目录（workspace 就在里面）。
-    """
+    """把后台任务的工作目录限制在 demo 根目录内。"""
     base = Path(root).resolve()
     target = (base / workdir).resolve() if workdir else base
     if not target.is_dir():
@@ -470,19 +534,13 @@ def _normalize_status(value: Any, exit_code: int | None) -> str:
     else:
         status = "success" if exit_code == 0 else ("failed" if exit_code is not None else "unknown")
 
-    # 进程退出码是最硬的证据：非 0 一律失败，不采信模型的“成功”
     if exit_code is not None and exit_code != 0:
         status = "failed"
     return status
 
 
 def extract_json_object(text: str) -> dict[str, Any] | None:
-    """从模型输出里找出第一个完整的 JSON 对象。
-
-    模型经常包 ```json 围栏、或者在 JSON 前后加解释；这里不依赖“整段必须是
-    JSON”，而是从每个 ``{`` 开始尝试 ``raw_decode``，第一个能解析成 dict 的
-    就用它。
-    """
+    """从模型输出里找出第一个完整的 JSON 对象。"""
     cleaned = (text or "").strip()
     if not cleaned:
         return None
@@ -515,17 +573,31 @@ def _string_list(value: Any, limit: int = 8) -> list[str]:
     return [item for item in items if item][:limit]
 
 
-def parse_verdict(raw: str, *, exit_code: int | None) -> MonitorVerdict:
-    """解析监控 agent 的最终输出；解析失败时退化成“按退出码判断”。"""
+def parse_verdict(
+    raw: str,
+    *,
+    exit_code: int | None,
+    done_marker: str | None = None,
+) -> MonitorVerdict:
+    """解析后台任务agent 的最终输出；解析失败时退化成“按退出码判断”。
+
+    ``done_marker`` 是任务自己打印的 ``[TASK_FAILED]`` / ``[TASK_DONE]``。
+    它不是“任务已结束”的证据（结束仍看 PID/退出码），但如果任务明确打印了
+    ``[TASK_FAILED]``，即使退出码是 0，也不应该被报告成成功。
+    """
     data = extract_json_object(raw)
     if data is None:
         status = _normalize_status("", exit_code)
         summary = _clean_text(raw)
         if not summary:
-            summary = "监控 agent 没有给出可解析的报告。"
+            summary = "后台任务agent 没有给出可解析的报告。"
         errors = []
         if exit_code not in (None, 0):
             errors.append(f"进程退出码 {exit_code}")
+        if done_marker == "TASK_FAILED":
+            status = "failed"
+            errors.append("任务输出包含 [TASK_FAILED]")
+            summary = "任务输出包含 [TASK_FAILED]；按失败处理。"
         return MonitorVerdict(
             status=status,
             summary=_truncate(summary, 800),
@@ -536,7 +608,7 @@ def parse_verdict(raw: str, *, exit_code: int | None) -> MonitorVerdict:
     status = _normalize_status(data.get("status"), exit_code)
     summary = _clean_text(data.get("summary") or data.get("conclusion"))
     if not summary:
-        summary = _truncate(_clean_text(raw), 800) or "监控 agent 没有写摘要。"
+        summary = _truncate(_clean_text(raw), 800) or "后台任务agent 没有写摘要。"
 
     highlights = _string_list(data.get("highlights") or data.get("key_points"))
     errors = _string_list(data.get("errors") or data.get("problems"))
@@ -544,10 +616,17 @@ def parse_verdict(raw: str, *, exit_code: int | None) -> MonitorVerdict:
         message = f"进程退出码 {exit_code}"
         if message not in errors:
             errors.append(message)
+    if done_marker == "TASK_FAILED":
+        if status != "failed":
+            summary = f"任务输出包含 [TASK_FAILED]；按失败处理。（agent 摘要：{summary}）"
+        status = "failed"
+        marker_error = "任务输出包含 [TASK_FAILED]"
+        if marker_error not in errors:
+            errors.append(marker_error)
 
     return MonitorVerdict(
         status=status,
-        summary=_truncate(summary, 800),
+        summary=summary,
         highlights=highlights,
         errors=errors[:8],
     )
@@ -575,14 +654,6 @@ def fallback_verdict(task: BackgroundTask, reason: str = "") -> MonitorVerdict:
     else:
         summary = "进程已结束，但退出码未知，无法确认成功。"
 
-    highlights = [
-        f"PID {task.pid}",
-        f"耗时 {task.duration():.1f} 秒",
-        f"日志 {task.log_path.name}",
-    ]
-    if task.done_marker:
-        highlights.append(f"任务自报标记 {task.done_marker}")
-
     errors: list[str] = []
     if reason:
         errors.append(reason)
@@ -591,11 +662,27 @@ def fallback_verdict(task: BackgroundTask, reason: str = "") -> MonitorVerdict:
         if message not in errors:
             errors.append(message)
 
+    # 任务自己明确打印了 TASK_FAILED，即使退出码是 0/未知，也不该报“成功”
+    if task.done_marker == "TASK_FAILED":
+        status = "failed"
+        summary = "任务自报 [TASK_FAILED]；按失败处理（退出码只作参考）。"
+        marker_error = "任务输出包含 [TASK_FAILED]"
+        if marker_error not in errors:
+            errors.append(marker_error)
+
+    highlights = [
+        f"PID {task.pid}",
+        f"耗时 {task.duration():.1f} 秒",
+        f"日志 {task.log_path.name}",
+    ]
+    if task.done_marker:
+        highlights.append(f"任务自报标记 {task.done_marker}")
+
     return MonitorVerdict(status=status, summary=summary, highlights=highlights, errors=errors)
 
 
 def make_result(task: BackgroundTask, verdict: MonitorVerdict, *, source: str) -> BackgroundResult:
-    """把“任务状态 + 监控结论”合成最终投递对象。"""
+    """把“任务状态 + agent 结论”合成最终投递对象。"""
     return BackgroundResult(
         task_id=task.task_id,
         name=task.name,
@@ -615,17 +702,45 @@ def make_result(task: BackgroundTask, verdict: MonitorVerdict, *, source: str) -
 
 
 # ============================================================
-# 五、监控 agent
+# 五、后台任务agent：启动 + 监控
 # ============================================================
 
 
-def build_monitor_agent(model: Any, task: BackgroundTask) -> Agent:
-    """为**单个**后台任务创建监控 agent。
+def build_background_agent(model: Any, task: BackgroundTask) -> Agent:
+    """创建**单个**“后台任务agent”：它先启动进程，再监控进程。
 
-    每个任务一个 agent、一套工具闭包，工具只认自己的 ``task``；这样多个后台
-    任务并发时，监控 agent 之间不会串台。监控 agent 没有会话历史，也不写入
-    主 agent 的 session——它只对“这个进程结束没有”负责。
+    这是本次重构的核心：不再由管理器直接启动进程 + 另建一个监控 agent，而是
+    一个 agent 用 ``start_process`` 工具启动、再用 ``wait_for_change`` 监控。
+    启动逻辑走 ``process_launcher.launch_process``（Python subprocess），所以
+    Windows / Linux / macOS 都能用。
     """
+
+    async def start_process() -> str:
+        """第一步：用 Python subprocess 启动后台进程。
+
+        这个工具会创建完全独立的进程：stdout/stderr 写入日志文件，stdin 关闭，
+        Windows 使用独立进程组/无控制台窗口，POSIX 使用新 session。启动成功后
+        返回 PID 和日志路径；失败会返回明确错误。
+
+        Returns:
+            启动结果（PID、日志路径），或失败原因。
+        """
+        if task.started:
+            return f"进程已经启动过：PID {task.pid}；日志 {task.log_path}。请直接调用 wait_for_change。"
+        try:
+            process = task.start()
+        except Exception as exc:
+            return (
+                f"启动失败：{type(exc).__name__}: {exc}\n"
+                "不要用同样的命令重试；请直接输出失败报告，由主 agent 决定是否换命令。"
+            )
+        return (
+            f"已启动后台进程。\n"
+            f"- PID：{process.pid}\n"
+            f"- 日志：{task.log_path}\n"
+            "下一步：调用 wait_for_change 等待新输出或进程退出；"
+            "进程没结束不能下结论。"
+        )
 
     async def wait_for_change(timeout_seconds: float = MONITOR_WAIT_SECONDS) -> str:
         """等待后台进程产生新输出或退出，然后返回当前状态快照。
@@ -639,6 +754,9 @@ def build_monitor_agent(model: Any, task: BackgroundTask) -> Agent:
             timeout_seconds: 最多等多少秒，建议 15~60；超时只代表“这段时间没变化”，
                 不代表任务失败。进程未结束时请继续调用。
         """
+        if not task.started:
+            return "进程尚未启动。请先调用 start_process。"
+
         try:
             timeout = float(timeout_seconds)
         except (TypeError, ValueError):
@@ -665,6 +783,8 @@ def build_monitor_agent(model: Any, task: BackgroundTask) -> Agent:
         Args:
             tail_chars: 最多返回多少字符，建议 2000~8000。
         """
+        if not task.started:
+            return "进程尚未启动，没有日志。请先调用 start_process。"
         try:
             limit = int(tail_chars)
         except (TypeError, ValueError):
@@ -681,30 +801,44 @@ def build_monitor_agent(model: Any, task: BackgroundTask) -> Agent:
         )
 
     return Agent(
-        name=f"监控agent-{task.task_id}",
+        name=f"后台任务agent-{task.task_id}",
         model=model,
         model_settings=ModelSettings(max_tokens=1200),
         tools=[
+            function_tool(start_process, name_override="start_process"),
             function_tool(wait_for_change, name_override="wait_for_change"),
             function_tool(read_log, name_override="read_log_tail"),
         ],
         instructions=(
-            f"你是「后台任务监控agent」，独立于主 agent 运行，只负责任务 {task.task_id}。\n"
-            "你的职责：观察这个后台进程的终端输出和 PID，判断它是否结束，并在结束后给出结论。\n"
+            f"你是「后台任务agent」，独立于主 agent 运行，负责 {task.task_id} 的"
+            "启动和监控两件事。\n"
             "\n"
-            "【判定规则】\n"
-            "1. 进程是否结束以 PID/退出码为准：wait_for_change 返回“已结束（退出码 …）”\n"
-            "   或 PID 不再存在，才算结束；\n"
-            "2. 终端输出里的 [TASK_DONE] / [TASK_FAILED] 只是任务自己打的线索，\n"
-            "   不能单独作为结束依据；进程没结束就不能下结论；\n"
-            "3. 退出码非 0、或输出里有明确报错，判为 failed；退出码 0 且没有明确报错，判为 success；\n"
-            "4. 不要编造日志里没有的内容，不要猜测文件内容；\n"
-            "5. 进程没结束时不要输出最终 JSON，继续调用 wait_for_change（它会阻塞等待变化）。\n"
+            "【第一步：启动】\n"
+            "必须先调用 start_process 启动进程；在它返回成功之前不要输出最终结论。\n"
+            "启动工具会使用 Python subprocess 创建独立进程（Windows 底层是 CreateProcess，"
+            "Linux/macOS 使用新 session），你不需要自己写启动代码。\n"
             "\n"
-            "【工作方式】\n"
-            "- 先调用 wait_for_change；看到“进程仍在运行”就继续调用；\n"
-            "- 需要复核完整输出时调用 read_log_tail；\n"
-            "- 确认进程结束后，直接输出一个 JSON 对象（不要代码围栏、不要多余解释）：\n"
+            "【第二步：监控】\n"
+            "1. 反复调用 wait_for_change；它会阻塞到有新输出或进程退出；\n"
+            "2. 进程是否结束以 PID/退出码为准：返回“已结束（退出码 …）”或 PID 不存在，"
+            "才算结束；\n"
+            "3. 终端输出里的 [TASK_DONE] / [TASK_FAILED] 只是任务自己打的线索，"
+            "不能单独作为结束依据；进程没结束就不能下结论；\n"
+            "4. 退出码非 0、或输出里有明确报错，判为 failed；退出码 0 且没有明确报错，"
+            "判为 success；\n"
+            "5. 需要复核完整输出时调用 read_log_tail；\n"
+            "6. 不要编造日志里没有的内容，不要猜测文件内容。\n"
+            "\n"
+            "【命令与环境变量】\n"
+            "- start_process 不经过 shell：命令里的 `|`、`>`、`&&` 不会被解释。"
+            "复杂逻辑应由主 agent 先用 write_task_script 写成脚本，命令只调用 "
+            "`python workspace/scripts/xxx.py`；如果命令本身带 shell 语法，按启动/执行"
+            "异常处理，不要假装它会被解释。\n"
+            "- 子进程继承当前环境变量（包括 OPENAI_API_KEY 等敏感变量）。不要读取或输出"
+            " os.environ，不要把密钥写进日志/报告/命令行；日志会展示 stdout/stderr。\n"
+            "\n"
+            "【最终输出】\n"
+            "进程结束后，直接输出一个 JSON 对象（不要代码围栏、不要多余解释）：\n"
             '{"status":"success|failed","summary":"一句话结论",'
             '"highlights":["关键进展/产出"],"errors":["错误或为空"]}\n'
             "\n"
@@ -716,21 +850,22 @@ def build_monitor_agent(model: Any, task: BackgroundTask) -> Agent:
     )
 
 
-def monitor_prompt(task: BackgroundTask) -> str:
-    """监控 agent 的启动提示：把任务事实一次交代清楚。"""
+def background_agent_prompt(task: BackgroundTask) -> str:
+    """后台任务agent 的启动提示：把任务事实一次交代清楚。"""
     return (
-        "# 开始监控一个后台任务\n\n"
+        "# 你接到了一个后台任务\n\n"
         f"- 任务 ID：{task.task_id}\n"
         f"- 名称：{task.name}\n"
         f"- 命令：{task.command}\n"
-        f"- PID：{task.pid}\n"
-        f"- 工作目录：{task.process.cwd}\n"
-        f"- 日志文件：{task.log_path}\n"
-        f"- 启动时间：{_format_time(task.started_at)}\n\n"
-        "请按系统提示里的规则，调用 wait_for_change 观察这个进程；"
-        "确认它结束后再输出最终 JSON。\n"
-        "注意：现在进程可能已经有了一些输出，也可能什么都还没打印；"
-        "第一次 wait_for_change 会把已有输出一起带回来。\n"
+        f"- 工作目录：{task.cwd}\n"
+        f"- 日志文件：{task.log_path}\n\n"
+        "请严格按顺序执行：\n"
+        "1. 调用 start_process 启动这个命令；\n"
+        "2. 反复调用 wait_for_change，观察 PID 与终端输出；\n"
+        "3. 确认进程结束后，输出最终 JSON 报告。\n\n"
+        "注意：现在进程还没有启动；第一次 wait_for_change 之前必须先 start_process。\n"
+        "命令不经过 shell（`|`、`>`、`&&` 不会被解释）；子进程继承当前环境变量，"
+        "不要读取或输出 os.environ/密钥。\n"
     )
 
 
@@ -786,7 +921,7 @@ class DeliveryRouter:
         return drained
 
     def submit(self, result: BackgroundResult) -> None:
-        """监控 agent 完成时的入口（在事件循环里调用）。"""
+        """后台任务agent 完成时的入口（在事件循环里调用）。"""
         if self.busy:
             self.queued += 1
             self.pending.append(result)
@@ -811,20 +946,21 @@ class DeliveryRouter:
 # ============================================================
 
 
-MonitorFactory = Callable[[Any, BackgroundTask], Agent]
+AgentFactory = Callable[[Any, BackgroundTask], Agent]
 
 
 class BackgroundTaskManager:
-    """管理所有后台任务：启动、监控、收尾、写元数据与报告。"""
+    """管理所有后台任务：创建任务、等 agent 启动进程、收尾、写报告。"""
 
     def __init__(
         self,
         root: Path,
         *,
         model: Any = None,
-        monitor_factory: MonitorFactory | None = build_monitor_agent,
+        agent_factory: AgentFactory | None = build_background_agent,
         router: DeliveryRouter | None = None,
         poll_interval: float = POLL_INTERVAL,
+        start_timeout: float = START_TIMEOUT,
         monitor_timeout: float = MONITOR_AGENT_TIMEOUT,
         max_task_seconds: float = TASK_MAX_SECONDS,
     ):
@@ -833,27 +969,37 @@ class BackgroundTaskManager:
         self.dir.mkdir(parents=True, exist_ok=True)
 
         self.model = model
-        self.monitor_factory = monitor_factory
+        self.agent_factory = agent_factory
         self.router = router
         self.poll_interval = poll_interval
+        self.start_timeout = start_timeout
         self.monitor_timeout = monitor_timeout
         self.max_task_seconds = max_task_seconds
 
         self.tasks: dict[str, BackgroundTask] = {}
-        self._counter = 0
-        self._monitor_tasks: set[asyncio.Task] = set()
+        self._counter = self._discover_counter()
+        self._bg_tasks: set[asyncio.Task] = set()
         self.completed = 0
 
+    def _discover_counter(self) -> int:
+        """从已有 ``bg-NN.json`` 里恢复计数，避免新进程覆盖上一轮的日志/报告。"""
+        maximum = 0
+        for path in self.dir.glob("bg-*.json"):
+            match = re.fullmatch(r"bg-(\d+)\.json", path.name)
+            if match:
+                maximum = max(maximum, int(match.group(1)))
+        return maximum
+
     # --------------------------------------------------------
-    # 启动
+    # 启动：交给后台任务agent；主 agent 只等到“进程已启动”
     # --------------------------------------------------------
 
-    def launch(self, name: str, command: str, workdir: str | None = None) -> BackgroundTask:
-        """启动一个后台任务，并立刻为它创建监控 agent。
+    async def launch(self, name: str, command: str, workdir: str | None = None) -> BackgroundTask:
+        """创建任务并等后台任务agent 把进程启动起来。
 
-        这是同步函数（CreateProcess 很快），但必须在事件循环线程里调用，因为
-        监控 agent 要 ``asyncio.create_task``。主 agent 的工具是 async 的，
-        天然满足这个条件。
+        注意：这里只等到 ``start_process`` 成功（毫秒级系统调用，加上 agent
+        第一次模型调用的延迟），**不等任务完成**。主 agent 拿到 PID 后就可以
+        向用户汇报并结束本轮。
         """
         label = (name or "").strip()
         if not label:
@@ -863,64 +1009,122 @@ class BackgroundTaskManager:
         normalized = normalize_command(command)
         self._counter += 1
         task_id = f"bg-{self._counter:02d}"
-
         log_path = self.dir / f"{task_id}.log"
-        process = create_process(normalized, cwd=cwd, log_path=log_path)
+
         task = BackgroundTask(
             task_id=task_id,
             name=label,
             command=normalized,
-            process=process,
+            cwd=cwd,
+            log_path=log_path,
             poll_interval=self.poll_interval,
         )
+        task.on_started = self._write_meta
         self.tasks[task_id] = task
         self._write_meta(task)
         log(
             "后台任务",
-            f"→ 已启动 {task_id}「{label}」：PID {task.pid}，日志 {log_path}",
+            f"→ 已创建 {task_id}「{label}」，交给后台任务agent 启动并监控：{normalized}",
         )
 
-        if self.monitor_factory is not None and self.model is not None:
+        if self.agent_factory is not None and self.model is not None:
             try:
-                agent = self.monitor_factory(self.model, task)
-            except Exception as exc:  # 创建 agent 失败不阻断任务本身
-                log("监控agent", f"⚠ 创建失败（{type(exc).__name__}: {exc}），改为确定性监控")
-                self._start_watcher(task)
-            else:
-                task.monitor_agent = agent
-                self._start_monitor(task, agent)
+                agent = self.agent_factory(self.model, task)
+            except Exception as exc:
+                reason = f"创建后台任务agent 失败：{type(exc).__name__}: {exc}"
+                self._abandon(task, reason)
+                raise RuntimeError(reason) from exc
+            task.agent = agent
+            self._start_background_agent(task, agent)
         else:
-            log("监控agent", "（未配置模型/监控工厂：仅启动进程，不创建监控 agent）")
+            # 没有模型时的确定性模式（测试/无模型环境）：管理器直接启动进程
+            try:
+                task.start()
+            except Exception as exc:
+                self._abandon(task, task.start_error or str(exc))
+                raise
+            self._start_watcher(task)
+
+        try:
+            await asyncio.wait_for(task.started_event.wait(), timeout=self.start_timeout)
+        except asyncio.TimeoutError:
+            reason = (
+                f"后台任务agent 在 {self.start_timeout:.0f} 秒内没有调用 start_process"
+            )
+            self._abandon(task, reason)
+            raise RuntimeError(reason) from None
+
+        if task.start_error:
+            reason = task.start_error
+            self._abandon(task, reason)
+            raise RuntimeError(reason)
+
+        if task.process is None:
+            reason = "后台任务agent 返回了，但进程没有启动"
+            self._abandon(task, reason)
+            raise RuntimeError(reason)
 
         return task
 
-    def _start_monitor(self, task: BackgroundTask, agent: Agent) -> None:
-        """为任务创建一个独立的 asyncio 监控任务。"""
-        log("监控agent", f"→ 已创建「{agent.name}」，开始观察 PID {task.pid} 的终端输出")
-        monitor = asyncio.create_task(self._run_monitor(task, agent), name=f"monitor-{task.task_id}")
-        self._monitor_tasks.add(monitor)
-        monitor.add_done_callback(self._monitor_tasks.discard)
+    def _start_background_agent(self, task: BackgroundTask, agent: Agent) -> None:
+        """为任务创建一个独立的 asyncio 任务来跑“后台任务agent”。"""
+        log(
+            "后台任务agent",
+            f"→ 已创建「{agent.name}」，它负责启动并持续监控 {task.task_id}",
+        )
+        bg_task = asyncio.create_task(
+            self._run_background_agent(task, agent),
+            name=f"background-agent-{task.task_id}",
+        )
+        task.agent_task = bg_task
+        self._bg_tasks.add(bg_task)
+        bg_task.add_done_callback(self._bg_tasks.discard)
 
     def _start_watcher(self, task: BackgroundTask) -> None:
-        """没有可用监控 agent 时的确定性兜底：只等进程结束。"""
-        watcher = asyncio.create_task(self._run_watcher(task), name=f"watcher-{task.task_id}")
-        self._monitor_tasks.add(watcher)
-        watcher.add_done_callback(self._monitor_tasks.discard)
+        """没有可用 agent 时的确定性兜底：只等进程结束。"""
+        watcher = asyncio.create_task(
+            self._run_watcher(task),
+            name=f"watcher-{task.task_id}",
+        )
+        task.agent_task = watcher
+        self._bg_tasks.add(watcher)
+        watcher.add_done_callback(self._bg_tasks.discard)
+
+    def _abandon(self, task: BackgroundTask, reason: str) -> None:
+        """启动握手失败：不再跟踪这个任务，也不投递结果（主 agent 已拿到错误）。"""
+        if task.report is not None:
+            return
+        task.abandoned = True
+        task.start_error = reason
+        task.status = "failed"
+        task.finished = True
+        task.finished_at = time.time()
+        if task.process is not None:
+            task.process.terminate()
+            try:
+                task.process.wait(1.0)  # 回收子进程，避免 POSIX 僵尸/句柄泄漏
+            except Exception:
+                pass
+        if task.agent_task is not None and not task.agent_task.done():
+            task.agent_task.cancel()
+        self.tasks.pop(task.task_id, None)
+        self._write_meta(task)
+        log("后台任务", f"✗ {task.task_id} 未启动成功，已放弃：{reason}")
 
     async def _run_watcher(self, task: BackgroundTask) -> None:
+        """无 agent 模式：直接等进程结束，再用确定性报告收尾。"""
         try:
-            finished = await self._wait_until_finished(
-                task, self._remaining_budget(task)
-            )
+            finished = await self._wait_until_finished(task, self._remaining_budget(task))
             if finished:
-                verdict = fallback_verdict(task, "未配置监控 agent，按退出码与日志生成报告")
-                self._finalize(task, make_result(task, verdict, source="fallback"))
+                verdict = fallback_verdict(task, "未配置后台任务agent，按退出码与日志生成报告")
             else:
                 verdict = fallback_verdict(
                     task,
                     f"超过 {self.max_task_seconds:.0f} 秒仍未结束，停止监控（进程不会被杀）",
                 )
-                self._finalize(task, make_result(task, verdict, source="fallback"))
+            self._finalize(task, make_result(task, verdict, source="fallback"))
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             log("后台任务", f"✗ {task.task_id} 兜底监控异常：{type(exc).__name__}: {exc}")
             verdict = fallback_verdict(task, f"兜底监控异常：{type(exc).__name__}: {exc}")
@@ -931,40 +1135,52 @@ class BackgroundTaskManager:
         return max(0.0, self.max_task_seconds - task.duration())
 
     # --------------------------------------------------------
-    # 监控 agent 的生命周期
+    # 后台任务agent 的生命周期
     # --------------------------------------------------------
 
-    async def _run_monitor(self, task: BackgroundTask, agent: Agent) -> None:
-        """跑监控 agent，并保证“只有进程真的结束才投递完成”。
+    async def _run_background_agent(self, task: BackgroundTask, agent: Agent) -> None:
+        """跑 agent：它自己启动、自己监控；编排层负责复核与兜底。
 
         顺序：
-        1. 监控 agent 自己调 wait_for_change，直到它认为结束；
-        2. 编排层复核：如果进程其实还在跑（agent 被标记骗了/提前收工），
-           不采信，继续确定性等待；
-        3. 结束后解析 JSON；解析失败/超时/异常 → 确定性兜底报告；
-        4. 写报告、写元数据、投递给 DeliveryRouter。
+        1. agent 第一步调用 start_process；如果它没启动就返回/报错，
+           通过 ``started_event`` 唤醒正在等待的 ``launch``；
+        2. agent 反复 wait_for_change，直到它认为结束；
+        3. 编排层复核：如果进程其实还在跑（被标记骗了/提前收工），不采信，
+           继续确定性等待；
+        4. 结束后解析 JSON；解析失败/超时/异常 → 确定性兜底报告；
+        5. 写报告、写元数据、投递给 DeliveryRouter。
         """
         raw = ""
         failure = ""
 
         try:
             run = await asyncio.wait_for(
-                Runner.run(agent, monitor_prompt(task), max_turns=MONITOR_MAX_TURNS),
+                Runner.run(agent, background_agent_prompt(task), max_turns=MONITOR_MAX_TURNS),
                 timeout=self.monitor_timeout,
             )
             raw = (run.final_output or "").strip()
+        except asyncio.CancelledError:
+            raise
         except asyncio.TimeoutError:
-            failure = f"监控 agent 超过 {self.monitor_timeout:.0f} 秒没有给出结论"
-            log("监控agent", f"⚠ {task.task_id} 本地超时 → 改为确定性等待进程结束")
+            failure = f"后台任务agent 超过 {self.monitor_timeout:.0f} 秒没有给出结论"
+            log("后台任务agent", f"⚠ {task.task_id} 本地超时 → 改为确定性等待进程结束")
         except Exception as exc:
-            failure = f"监控 agent 异常：{type(exc).__name__}: {exc}"
-            log("监控agent", f"⚠ {task.task_id} 运行失败（{failure}）→ 改为确定性等待")
+            failure = f"后台任务agent 异常：{type(exc).__name__}: {exc}"
+            log("后台任务agent", f"⚠ {task.task_id} 运行失败（{failure}）→ 改为确定性等待")
+
+        # 如果 agent 没启动进程（或启动失败），主 agent 的工具还在等握手
+        if not task.started:
+            reason = failure or task.start_error or "后台任务agent 没有调用 start_process"
+            task.start_error = reason
+            task.started_event.set()
+            log("后台任务agent", f"✗ {task.task_id} 没有启动进程：{reason}")
+            return
 
         # 复核：不管模型怎么说，进程没结束就不算完成
         if not task.finished:
             remaining = self._remaining_budget(task)
             log(
-                "监控agent",
+                "后台任务agent",
                 f"{task.task_id} 的 agent 已返回，但进程尚未结束 → 编排层继续等 PID 消失"
                 f"（剩余预算 {remaining:.0f}s）",
             )
@@ -979,17 +1195,24 @@ class BackgroundTaskManager:
                 return
 
         if raw and not failure:
-            verdict = parse_verdict(raw, exit_code=task.exit_code)
-            source = "monitor_agent"
+            verdict = parse_verdict(
+                raw,
+                exit_code=task.exit_code,
+                done_marker=task.done_marker,
+            )
+            source = "background_agent"
             log(
-                "监控agent",
+                "后台任务agent",
                 f"← {task.task_id} 结论：{STATUS_LABELS.get(verdict.status, verdict.status)}"
                 f"（退出码 {task.exit_code}）",
             )
         else:
-            verdict = fallback_verdict(task, failure or "监控 agent 没有给出报告")
+            verdict = fallback_verdict(task, failure or "后台任务agent 没有给出报告")
             source = "fallback"
-            log("监控agent", f"← {task.task_id} 使用确定性兜底报告（{failure or '无模型输出'}）")
+            log(
+                "后台任务agent",
+                f"← {task.task_id} 使用确定性兜底报告（{failure or '无模型输出'}）",
+            )
 
         self._finalize(task, make_result(task, verdict, source=source))
 
@@ -1013,14 +1236,17 @@ class BackgroundTaskManager:
 
         report_path = self.dir / f"{task.task_id}-report.md"
         result.report_path = report_path
-        report_path.write_text(render_report(result), encoding="utf-8")
+        try:
+            report_path.write_text(render_report(result), encoding="utf-8")
+        except OSError as exc:
+            # 报告写不出去也不能阻止结果投递：主 agent 仍然应该收到通知
+            log("后台任务", f"⚠ 写报告失败（{exc}），继续投递结果")
 
         task.report = result
         task.status = result.status
         task.finished = True
         if task.finished_at is None:
             task.finished_at = time.time()
-        task.process.close()  # 只关父进程句柄，不杀进程
         self._write_meta(task)
         self.completed += 1
 
@@ -1029,7 +1255,11 @@ class BackgroundTaskManager:
             f"← {result.describe()}；报告 {report_path.relative_to(self.root)}",
         )
         if self.router is not None:
-            self.router.submit(result)
+            try:
+                self.router.submit(result)
+            except Exception as exc:
+                # 投递失败不应让监控任务带着未处理异常退出；至少日志里留痕
+                log("后台任务", f"⚠ 投递结果到主循环失败：{type(exc).__name__}: {exc}")
 
     # --------------------------------------------------------
     # 元数据 / 状态
@@ -1046,7 +1276,7 @@ class BackgroundTaskManager:
             log("后台任务", f"⚠ 写元数据失败：{exc}")
 
     def active_tasks(self) -> list[BackgroundTask]:
-        """还没收尾的任务（进程可能已结束，但监控/报告尚未完成）。"""
+        """还没收尾的任务（可能启动中、运行中，或进程结束但监控尚未收尾）。"""
         return [task for task in self.tasks.values() if task.report is None]
 
     def get(self, task_id: str) -> BackgroundTask | None:
@@ -1065,13 +1295,16 @@ class BackgroundTaskManager:
             task.poll()  # 刷新最新状态
             if task.report is not None:
                 state = f"已收尾：{task.report.status_label}"
+            elif not task.started:
+                state = "启动中（等待后台任务agent）"
             elif task.finished:
                 state = "进程已结束，等待监控收尾"
             else:
                 state = "运行中"
+            pid = task.pid or "—"
             lines.append(
                 f"- {task.task_id}「{task.name}」：{state}；"
-                f"PID {task.pid}；已运行 {task.duration():.1f}s；"
+                f"PID {pid}；已运行 {task.duration():.1f}s；"
                 f"日志 {task.log_path.relative_to(self.root)}"
             )
         return "\n".join(lines)
@@ -1095,7 +1328,7 @@ def render_report(result: BackgroundResult) -> str:
         f"- 结束：{result.finished_at}\n"
         f"- 耗时：{result.duration:.1f} 秒\n"
         f"- 日志：`{result.log_path}`\n"
-        f"- 报告来源：{'监控 agent' if result.source == 'monitor_agent' else '确定性兜底'}\n\n"
+        f"- 报告来源：{'后台任务agent' if result.source == 'background_agent' else '确定性兜底'}\n\n"
         "## 摘要\n\n"
         f"{result.summary}\n\n"
         "## 要点\n\n"
@@ -1125,7 +1358,7 @@ def render_result_for_agent(result: BackgroundResult) -> str:
         f"- 命令：{result.command}\n"
         f"- 日志：{result.log_path}\n"
         f"- 报告：{result.report_path or '（未生成）'}\n\n"
-        "【结论（监控 agent / 确定性兜底）】\n"
+        "【结论（后台任务agent / 确定性兜底）】\n"
         f"{result.summary}\n\n"
         "【关键进展 / 产出】\n"
         f"{highlights}\n\n"

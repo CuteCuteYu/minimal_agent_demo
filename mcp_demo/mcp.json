@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "orders": {
+      "command": "${PYTHON}",
+      "args": ["${CWD}/demo_server.py"],
+      "env": {},
+      "cache_tools_list": true
+    }
+  }
+}
