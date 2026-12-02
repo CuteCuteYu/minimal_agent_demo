@@ -1,0 +1,16 @@
+# Python 生成物
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# 共享虚拟环境
+.venv/
+
+# 运行时产物（multi_agent_demo）
+workspace/
+workspace_guard_test/
+workspace_unit_test/
+run.log
+.run.lock

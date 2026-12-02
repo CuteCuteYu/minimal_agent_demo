@@ -1,0 +1,9 @@
+[project]
+name = "agent-demo"
+version = "0.1.0"
+description = "共享一个 Python 环境的 agent 示例集合（multi_agent_demo / todo_demo / history_demo / context_demo）"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "openai-agents>=0.26.2",
+]
