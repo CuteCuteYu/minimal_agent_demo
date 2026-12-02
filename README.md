@@ -30,13 +30,13 @@ agent_demo\
 ## 环境准备：Python 与 uv
 
 仓库不提交虚拟环境，只提交依赖声明；**Python 解释器和依赖都由 uv 按 `pyproject.toml` + `uv.lock` 复现**。
-换一台机器只需要准备两样：`uv`（手动装一次）和能访问包索引的网络。
+换一台机器只要有 `uv`（手动装一次）、能访问包索引的网络，再加上克隆仓库用的 `git` 就够了——Python 3.12 不必自己装。
 
 | 依赖项 | 要求 | 备注 |
 | --- | --- | --- |
 | uv | 0.9 及以上（`uv --version` 确认） | 建环境、装依赖、锁定版本、跑脚本，只用这一个工具 |
 | Python | 3.12（`.python-version` 固定，`requires-python = ">=3.12"`） | **不用自己装**：`uv sync` 发现本机没有 3.12 会自动下载一份托管版本 |
-| 磁盘 | 约 150 MB | `.venv`（40 个包，约 70 MB）+ uv 托管的 Python + 下载缓存 |
+| 磁盘 | 约 500 MB | `.venv`（40 个包，约 70 MB）+ uv 托管的 Python + 下载缓存 |
 | 网络 | 只有第一次 `uv sync` 需要 | 装完可离线运行；`uv sync` 幂等，可重复执行 |
 
 ### 安装 uv
@@ -76,7 +76,7 @@ uv sync                            # 建 .venv，按 uv.lock 装齐依赖（幂�
 uv run python -V                   # Python 3.12.x，用的是根目录 .venv
 
 cd todo_demo
-uv run python main.py "帮我准备周会材料"
+uv run python main.py "帮我准备周会材料"   # 需要先配好 OPENAI_*，见下一节「环境变量」
 ```
 
 **不需要 `activate`**：`uv run` 会自动找到根目录 `.venv`；手动激活反而容易在子目录里误用另一个环境。
@@ -147,8 +147,8 @@ D:\code\ai\agent_demo\.venv\Scripts\python.exe main.py         # 绝对路径
 | `OPENAI_MODEL` | 是 | 模型名 | `gpt-4o-mini` |
 
 `config.py` 会扫描本机**所有以 `openai` 开头**的变量（大小写不敏感），但只消费上面三个；
-缺任何一个都会在启动时以 `SystemExit` 退出，并列出「缺少哪些变量、当前找到了哪些 `openai*` 变量名」，
-**不会打印变量的值**。
+需要调用模型的入口缺任何一个都会在启动时以 `SystemExit` 退出，并列出「缺少哪些变量、当前找到了哪些 `openai*` 变量名」，
+**不会打印变量的值**（`--check`、`--schema` 这类离线命令不加载配置，不需要密钥）。
 
 模型通道由代码固定，不需要环境变量：默认切到 `chat_completions`（第三方网关一般只实现这个）并关闭 tracing。
 `skill_demo` 是唯一例外——它显式走 Responses API，`base_url` 末尾不是 `/v1` 时会自动补上。
